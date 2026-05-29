@@ -3048,13 +3048,8 @@ def main() -> None:
         if backend is None:
             backend = _detect_backend()
             if backend is None:
-                print(
-                    "error: no LLM API key found. Set GEMINI_API_KEY or GOOGLE_API_KEY "
-                    "(gemini), MOONSHOT_API_KEY (kimi), ANTHROPIC_API_KEY (claude), "
-                    "OPENAI_API_KEY (openai), DEEPSEEK_API_KEY (deepseek), "
-                    "or pass --backend.",
-                    file=sys.stderr,
-                )
+                from graphify.subscription_auth import format_subscription_hint
+                print(f"error: {format_subscription_hint()}", file=sys.stderr)
                 sys.exit(1)
         if backend not in _BACKENDS:
             print(
@@ -3097,6 +3092,28 @@ def main() -> None:
                     print(
                         "error: backend 'claude-cli' requires the `claude` CLI on $PATH "
                         "(install Claude Code and run `claude` once to authenticate).",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+            elif backend == "codex-cli":
+                import shutil as _shutil
+                allow_no_key = _shutil.which("codex") is not None
+                if not allow_no_key:
+                    print(
+                        "error: backend 'codex-cli' requires the `codex` CLI on $PATH "
+                        "(install Codex and run `codex login` once to authenticate).",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+            elif backend == "subscription-proxy":
+                from graphify.subscription_auth import subscription_backend_available
+                allow_no_key = subscription_backend_available("subscription-proxy")
+                if not allow_no_key:
+                    print(
+                        "error: backend 'subscription-proxy' requires a running OAuth "
+                        "proxy. Start Hermes with `hermes proxy start`, or set "
+                        "GRAPHIFY_SUBSCRIPTION_PROXY_URL to your proxy base URL "
+                        "(e.g. http://127.0.0.1:8645/v1).",
                         file=sys.stderr,
                     )
                     sys.exit(1)

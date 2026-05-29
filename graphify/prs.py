@@ -547,12 +547,14 @@ _TRIAGE_MODEL_DEFAULTS: dict[str, str] = {
     "kimi":   "kimi-k2.6",
     "openai": "gpt-4.1-mini",
     "gemini": "gemini-3-flash-preview",
+    "subscription-proxy": "Hermes-4-70B",
 }
 
 
 def _resolve_triage_backend() -> tuple[str, str]:
     """Return (backend, model) using GRAPHIFY_TRIAGE_BACKEND or first available key."""
     from graphify.llm import BACKENDS, _get_backend_api_key, _default_model_for_backend
+    from graphify.subscription_auth import detect_subscription_backend
 
     explicit = os.environ.get("GRAPHIFY_TRIAGE_BACKEND", "").strip()
     if explicit in BACKENDS:
@@ -568,9 +570,12 @@ def _resolve_triage_backend() -> tuple[str, str]:
                      or _default_model_for_backend(b))
             return b, model
 
-    import shutil
-    if shutil.which("claude"):
-        return "claude-cli", "claude-code-plan"
+    sub = detect_subscription_backend()
+    if sub is not None:
+        model = (os.environ.get("GRAPHIFY_TRIAGE_MODEL")
+                 or _TRIAGE_MODEL_DEFAULTS.get(sub)
+                 or _default_model_for_backend(sub))
+        return sub, model
 
     return "ollama", _default_model_for_backend("ollama")
 
@@ -626,11 +631,15 @@ def triage_with_opus(prs: list[PRInfo], base: str) -> None:
                     print(text.replace("\n", "\n  "), end="", flush=True)
             print("\n")
 
-        elif backend in ("kimi", "openai", "gemini", "ollama"):
+        elif backend in ("kimi", "openai", "gemini", "ollama", "subscription-proxy"):
             from openai import OpenAI
+            from graphify.llm import _subscription_proxy_base_url
             cfg = BACKENDS[backend]
             api_key = _get_backend_api_key(backend) or "ollama"
-            client = OpenAI(api_key=api_key, base_url=cfg.get("base_url", ""))
+            base_url = cfg.get("base_url", "")
+            if backend == "subscription-proxy":
+                base_url = _subscription_proxy_base_url()
+            client = OpenAI(api_key=api_key, base_url=base_url)
             with client.chat.completions.create(
                 model=model, max_tokens=1024, stream=True,
                 messages=[{"role": "user", "content": prompt}],
@@ -655,6 +664,17 @@ def triage_with_opus(prs: list[PRInfo], base: str) -> None:
                     result = json.loads(proc.stdout).get("result") or proc.stdout
                 except json.JSONDecodeError:
                     result = proc.stdout
+                for line in result.splitlines():
+                    print(f"  {line}")
+                print()
+
+        elif backend == "codex-cli":
+            from graphify.llm import _call_codex_cli_plain
+            try:
+                result = _call_codex_cli_plain(prompt)
+            except RuntimeError as exc:
+                print(red(f"  codex exec failed: {exc}"), file=sys.stderr)
+            else:
                 for line in result.splitlines():
                     print(f"  {line}")
                 print()

@@ -1,6 +1,8 @@
 """Tests for the Ollama backend additions in graphify/llm.py."""
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from graphify.llm import detect_backend, BACKENDS
 
 
@@ -15,7 +17,8 @@ def test_detect_backend_ollama(monkeypatch):
     monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-    assert detect_backend() == "ollama"
+    with patch("graphify.subscription_auth.detect_subscription_backend", return_value=None):
+        assert detect_backend() == "ollama"
 
 
 def test_detect_backend_kimi_beats_ollama(monkeypatch):
@@ -40,7 +43,8 @@ def test_detect_backend_none_without_envvars(monkeypatch):
     monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    assert detect_backend() is None
+    with patch("graphify.subscription_auth.detect_subscription_backend", return_value=None):
+        assert detect_backend() is None
 
 
 def test_ollama_api_key_sentinel(monkeypatch):

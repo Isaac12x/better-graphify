@@ -25,7 +25,7 @@
 
 Type `/graphify` in your AI coding assistant and it maps your entire project — code, docs, PDFs, images, videos — into a knowledge graph you can query instead of grepping through files.
 
-Works in Claude Code, Codex, OpenCode, Cursor, Gemini CLI, GitHub Copilot CLI, VS Code Copilot Chat, Aider, Amp, OpenClaw, Factory Droid, Trae, Hermes, Kimi Code, Kiro, Pi, and Google Antigravity.
+Works in Claude Code, Codex, OpenCode, Cursor, Gemini CLI, GitHub Copilot CLI, VS Code Copilot Chat, Aider, Amp, OpenClaw, Factory Droid, Trae, Hermes, Kimi Code, Kiro, Pi, and Google Antigravity. And now with claude-cli(oauth), codex-cli (oauth), kimi(oauth), minmax(oauth), GLM (oauth)
 
 ```
 /graphify .
@@ -88,6 +88,14 @@ uv tool install graphifyy
 # Alternatives:
 pipx install graphifyy
 pip install graphifyy
+
+# From this local repo:
+uv tool install .
+# With optional extras (PDF, MCP, video, etc.)
+uv tool install ".[all]"
+# Or via pipx
+pipx install .
+pipx install ".[all]"
 ```
 
 **Step 2 — register the skill with your AI assistant:**
@@ -290,6 +298,8 @@ dist/
 !src/**
 ```
 
+# TODO: add language so it adds this automatically for that language.
+
 ---
 
 ## Team setup
@@ -376,6 +386,7 @@ pip installs scripts to a user bin directory that may not be on your PATH. Fix:
 - macOS: add `~/Library/Python/3.x/bin` to your PATH in `~/.zshrc`
 - Linux: add `~/.local/bin` to your PATH in `~/.bashrc`
 - Or use `uv tool install graphifyy` / `pipx install graphifyy` — both manage PATH automatically.
+- Or run: python -m graphify instead
 
 **`python -m graphify` works but `graphify` command doesn't**
 Your shell's PATH doesn't include the Python scripts directory. Use `uv` or `pipx` instead of plain `pip`.
@@ -599,3 +610,66 @@ uv run pytest tests/ -q -k "python"    # filter by name
 See [ARCHITECTURE.md](ARCHITECTURE.md) for module responsibilities and how to add a language.
 
 </details>
+
+============================================================================================
+
+# New; oauth and backend autodetection
+Added OAuth subscription support for headless graphify extract, following the same patterns
+  Hermes Agent uses.
+
+  What changed
+
+  1. New module: graphify/subscription_auth.py
+
+  Discovery layer for subscription auth, similar to Hermes’s provider resolution:
+
+  ┌────────────────────┬────────────────────────────────────────────────────────────────────────┐
+  │ Backend            │ Auth source                                                            │
+  ├────────────────────┼────────────────────────────────────────────────────────────────────────┤
+  │ subscription-proxy │ Hermes proxy (hermes proxy start) or any OpenAI-compatible OAuth proxy │
+  │ claude-cli         │ Claude Code subscription via claude -p                                 │
+  │ codex-cli          │ Codex subscription via codex exec                                      │
+  └────────────────────┴────────────────────────────────────────────────────────────────────────┘
+
+  2. New LLM backends in graphify/llm.py
+
+  • codex-cli — shells out to codex exec, uses existing Codex OAuth login (no OPENAI_API_KEY)
+  • subscription-proxy — OpenAI-compatible proxy that injects OAuth creds (Hermes default:
+    http://127.0.0.1:8645/v1)
+
+  3. Smarter auto-detection
+
+  detect_backend() priority is now:
+
+  API keys → bedrock → subscription-proxy → claude-cli → codex-cli → ollama
+
+  Paid API keys still win over incidental local CLIs/proxies.
+
+  4. Claude API key expansion
+
+  The claude backend also accepts ANTHROPIC_TOKEN and CLAUDE_CODE_OAUTH_TOKEN (Hermes-style).
+
+  How to use it
+
+  Claude Code subscription (already existed, now auto-detected):
+
+  graphify extract ./docs --backend claude-cli
+
+  OpenAI Codex subscription:
+
+  codex login   # once
+  graphify extract ./docs --backend codex-cli
+
+  Hermes Agent subscription proxy (Nous Portal, xAI, etc.):
+
+  hermes auth add nous    # once
+  hermes proxy start      # terminal 1
+  # terminal 2
+  graphify extract ./docs --backend subscription-proxy
+  # or set explicitly:
+  export GRAPHIFY_SUBSCRIPTION_PROXY_URL=http://127.0.0.1:8645/v1
+  export GRAPHIFY_SUBSCRIPTION_PROXY_MODEL=Hermes-4-70B
+
+  Optional auto-probe when proxy URL isn’t set explicitly:
+
+  export GRAPHIFY_SUBSCRIPTION_PROXY_CHECK=1

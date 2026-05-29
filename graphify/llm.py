@@ -48,7 +48,7 @@ BACKENDS: dict[str, dict] = {
     "claude": {
         "base_url": "https://api.anthropic.com",
         "default_model": "claude-sonnet-4-6",
-        "env_key": "ANTHROPIC_API_KEY",
+        "env_keys": ["ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
         "pricing": {"input": 3.0, "output": 15.0},  # USD per 1M tokens
         "temperature": 0,
         "max_tokens": 16384,
@@ -115,7 +115,31 @@ BACKENDS: dict[str, dict] = {
         "temperature": 0,
         "max_tokens": 16384,
     },
+    "codex-cli": {
+        # Routes through the locally-installed `codex` CLI (OpenAI Codex) using
+        # `codex exec`. Authenticates via the user's Codex subscription OAuth
+        # store instead of a separate OPENAI_API_KEY.
+        "default_model": "codex-subscription",
+        "pricing": {"input": 0.0, "output": 0.0},
+        "temperature": 0,
+        "max_tokens": 16384,
+    },
+    "subscription-proxy": {
+        # OpenAI-compatible local proxy that attaches OAuth subscription creds
+        # (Hermes Agent: `hermes proxy start` → http://127.0.0.1:8645/v1).
+        # The client bearer is ignored; the proxy injects the real token.
+        "base_url": "http://127.0.0.1:8645/v1",
+        "default_model": "Hermes-4-70B",
+        "model_env_key": "GRAPHIFY_SUBSCRIPTION_PROXY_MODEL",
+        "env_key": "GRAPHIFY_SUBSCRIPTION_PROXY_KEY",
+        "pricing": {"input": 0.0, "output": 0.0},
+        "temperature": 0,
+        "max_completion_tokens": 16384,
+    },
 }
+
+# Backends that authenticate via subscription/OAuth/IAM instead of a paid API key.
+_NO_API_KEY_BACKENDS = frozenset({"bedrock", "claude-cli", "codex-cli", "subscription-proxy"})
 
 
 def _resolve_max_tokens(default: int) -> int:
@@ -240,11 +264,21 @@ def _backend_env_keys(backend: str) -> list[str]:
 
 def _get_backend_api_key(backend: str) -> str:
     """Return the first configured API key for backend, or an empty string."""
+    if backend == "subscription-proxy":
+        from graphify.subscription_auth import subscription_proxy_api_key
+
+        return subscription_proxy_api_key()
     for env_key in _backend_env_keys(backend):
         value = os.environ.get(env_key)
         if value:
             return value
     return ""
+
+
+def _subscription_proxy_base_url() -> str:
+    from graphify.subscription_auth import subscription_proxy_url
+
+    return subscription_proxy_url()
 
 
 def _format_backend_env_keys(backend: str) -> str:
@@ -502,6 +536,83 @@ def _call_claude_cli(user_message: str, max_tokens: int = 8192, *, deep_mode: bo
     return result
 
 
+def _run_codex_exec(prompt: str, *, timeout: int = 600) -> str:
+    """Run ``codex exec`` and return the agent's last message text."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    if shutil.which("codex") is None:
+        raise RuntimeError(
+            "OpenAI Codex CLI not found on $PATH. Install Codex and run "
+            "`codex login` once to authenticate."
+        )
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as out_f:
+        out_path = out_f.name
+
+    try:
+        proc = subprocess.run(
+            [
+                "codex", "exec",
+                "-s", "read-only",
+                "--skip-git-repo-check",
+                "--output-last-message", out_path,
+            ],
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"codex exec exited {proc.returncode}: {proc.stderr.strip()[:500]}"
+            )
+
+        try:
+            return Path(out_path).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise RuntimeError(
+                f"codex exec did not write output to {out_path}: {exc}"
+            ) from exc
+    finally:
+        try:
+            Path(out_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _call_codex_cli_plain(prompt: str, *, timeout: int = 600) -> str:
+    """Plain-text Codex exec for lightweight callers (triage, dedup)."""
+    return _run_codex_exec(prompt, timeout=timeout)
+
+
+def _call_codex_cli(user_message: str, max_tokens: int = 8192, *, deep_mode: bool = False) -> dict:
+    """Call OpenAI Codex via the locally-installed `codex exec` CLI.
+
+    Routes through the user's Codex subscription OAuth credentials instead of a
+    separate OPENAI_API_KEY. Mirrors the Hermes Agent pattern of reusing the
+    agent CLI's existing login.
+    """
+    prompt = f"{_extraction_system(deep=deep_mode)}\n\n{user_message}"
+    raw_content = _run_codex_exec(prompt)
+    result = _parse_llm_json(raw_content or "{}")
+    result["input_tokens"] = 0
+    result["output_tokens"] = 0
+    result["model"] = "codex-subscription"
+    result["finish_reason"] = "stop"
+    if _response_is_hollow(raw_content, result):
+        print(
+            "[graphify] codex-cli returned a hollow response; treating as "
+            "truncation so adaptive retry can bisect the chunk.",
+            file=sys.stderr,
+        )
+        result["finish_reason"] = "length"
+    return result
+
+
 def _call_bedrock(model: str, user_message: str, max_tokens: int = 8192, *, deep_mode: bool = False) -> dict:
     """Call AWS Bedrock via boto3 Converse API using the standard AWS credential chain."""
     try:
@@ -578,7 +689,7 @@ def extract_files_direct(
             file=sys.stderr,
         )
         key = "ollama"
-    if not key and backend not in ("bedrock", "claude-cli"):
+    if not key and backend not in _NO_API_KEY_BACKENDS:
         raise ValueError(
             f"No API key for backend '{backend}'. "
             f"Set {_format_backend_env_keys(backend)} or pass api_key=."
@@ -591,10 +702,15 @@ def extract_files_direct(
         return _call_claude(key, mdl, user_msg, max_tokens=max_out, deep_mode=deep_mode)
     if backend == "claude-cli":
         return _call_claude_cli(user_msg, max_tokens=max_out, deep_mode=deep_mode)
+    if backend == "codex-cli":
+        return _call_codex_cli(user_msg, max_tokens=max_out, deep_mode=deep_mode)
     if backend == "bedrock":
         return _call_bedrock(mdl, user_msg, max_tokens=max_out, deep_mode=deep_mode)
+    base_url = cfg["base_url"]
+    if backend == "subscription-proxy":
+        base_url = _subscription_proxy_base_url()
     return _call_openai_compat(
-        cfg["base_url"],
+        base_url,
         key,
         mdl,
         user_msg,
@@ -916,6 +1032,9 @@ def extract_corpus_parallel(
     # over session state. Force serial unless the user explicitly opts in.
     if backend == "claude-cli" and os.environ.get("GRAPHIFY_CLAUDE_CLI_PARALLEL", "").strip() != "1":
         max_concurrency = 1
+    # codex-cli has the same single-session constraint as claude-cli.
+    if backend == "codex-cli" and os.environ.get("GRAPHIFY_CODEX_CLI_PARALLEL", "").strip() != "1":
+        max_concurrency = 1
     workers = max(1, min(max_concurrency, total))
     if workers == 1:
         # Avoid thread pool overhead for single-worker runs (and keep
@@ -988,7 +1107,7 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
         ollama_url = os.environ.get("OLLAMA_BASE_URL", cfg.get("base_url", ""))
         _validate_ollama_base_url(ollama_url)
         key = "ollama"
-    if not key and backend not in ("bedrock", "claude-cli"):
+    if not key and backend not in _NO_API_KEY_BACKENDS:
         raise ValueError(
             f"No API key for backend '{backend}'. Set {_format_backend_env_keys(backend)}."
         )
@@ -1028,6 +1147,9 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
             raise RuntimeError(f"claude -p produced unparseable JSON envelope: {exc}") from exc
         return envelope.get("result", "")
 
+    if backend == "codex-cli":
+        return _call_codex_cli_plain(prompt, timeout=600)
+
     if backend == "bedrock":
         try:
             import boto3
@@ -1044,12 +1166,15 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
         )
         return resp.get("output", {}).get("message", {}).get("content", [{}])[0].get("text", "")
 
-    # OpenAI-compatible (kimi, openai, gemini, ollama)
+    # OpenAI-compatible (kimi, openai, gemini, ollama, subscription-proxy)
     try:
         from openai import OpenAI
     except ImportError as exc:
         raise ImportError("openai package required for this backend") from exc
-    client = OpenAI(api_key=key, base_url=cfg["base_url"])
+    base_url = cfg["base_url"]
+    if backend == "subscription-proxy":
+        base_url = _subscription_proxy_base_url()
+    client = OpenAI(api_key=key, base_url=base_url)
     kwargs: dict = {
         "model": mdl,
         "messages": [{"role": "user", "content": prompt}],
@@ -1060,7 +1185,7 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
         kwargs["temperature"] = temperature
     if cfg.get("reasoning_effort"):
         kwargs["reasoning_effort"] = cfg["reasoning_effort"]
-    if "moonshot" in cfg["base_url"]:
+    if "moonshot" in base_url:
         kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
     resp = client.chat.completions.create(**kwargs)
     if not resp.choices or resp.choices[0].message is None:
@@ -1112,21 +1237,24 @@ def _validate_ollama_base_url(url: str) -> None:
 
 
 def detect_backend() -> str | None:
-    """Return the name of whichever backend has an API key set, or None.
+    """Return the name of whichever backend has credentials set, or None.
 
-    Priority: gemini → kimi → claude → openai → bedrock → ollama (last, opt-in).
+    Priority: gemini → kimi → claude → openai → deepseek → bedrock →
+    subscription-proxy → claude-cli → codex-cli → ollama (last, opt-in).
 
-    Ollama is intentionally checked LAST so a paid API key (Anthropic/OpenAI/etc.)
-    is never silently shadowed by an incidental OLLAMA_BASE_URL in the environment
-    — see security finding F-002/F-029. Setting OLLAMA_BASE_URL alongside a paid
-    key now keeps you on the paid backend; remove the paid key (or pass
-    --backend ollama explicitly) to route to the local model.
+    Subscription backends (Hermes proxy, Claude Code, Codex) are checked after
+    paid API keys so explicit keys are never shadowed. Ollama remains last.
     """
     for backend in ("gemini", "kimi", "claude", "openai", "deepseek"):
         if _get_backend_api_key(backend):
             return backend
     if os.environ.get("AWS_PROFILE") or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"):
         return "bedrock"
+    from graphify.subscription_auth import detect_subscription_backend
+
+    sub = detect_subscription_backend()
+    if sub is not None:
+        return sub
     ollama_url = os.environ.get("OLLAMA_BASE_URL")
     if ollama_url:
         _validate_ollama_base_url(ollama_url)
